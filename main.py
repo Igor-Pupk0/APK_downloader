@@ -22,13 +22,21 @@ logging.basicConfig(
     ]
 )
 
+TARGET_SPEED_MBPS = 1.0
+CHUNK_SIZE_BYTES = 1024 * 512
+
+REQUIRED_TIME_PER_CHUNK = (CHUNK_SIZE_BYTES / (1024 * 1024)) / TARGET_SPEED_MBPS
+
+def throttle_callback(chunk):
+    time.sleep(10)
+
 
 
 def upload_file_to_ftp(filename, filepath):
 
-    AVG_SPEED_MBPS = 1.0
-    MIN_TIMEOUT = 30
-    MAX_TIMEOUT = 600   
+    AVG_SPEED_MBPS = 5.0
+    MIN_TIMEOUT = 15
+    MAX_TIMEOUT = 180 
 
     file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
     calculated_timeout = max(MIN_TIMEOUT, min(file_size_mb / AVG_SPEED_MBPS, MAX_TIMEOUT))
@@ -44,37 +52,62 @@ def upload_file_to_ftp(filename, filepath):
     ftp_connection = ftplib.FTP()
     try:
         ftp_connection.connect(FTP_SERVER_DOMAIN, FTP_SERVER_PORT, timeout=calculated_timeout)
+        ftp_connection.login(user=FTP_USERNAME, passwd=FTP_PASSWORD)
     except:
-        logging.error("Не удалось подключиться к FTP серверу, жду таймаут...")
+        logging.error("Can`t connect to FTP server, wait timeout...")
         time.sleep(TIMEOUT)
         
         return upload_file_to_ftp(filename, filepath)
     
-    ftp_connection.login(user=FTP_USERNAME, passwd=FTP_PASSWORD)
-
-    if FTP_FOLDER_FOR_APKS[1:] not in ftp_connection.nlst():
-        ftp_connection.mkd(FTP_FOLDER_FOR_APKS)
-    ftp_connection.cwd(FTP_FOLDER_FOR_APKS)
-
-    logging.info("Подключение успешно.")
-
-    for folder in [year, month, day]:
-        if folder not in ftp_connection.nlst():
-            ftp_connection.mkd(folder)
-        ftp_connection.cwd(folder)
-
-    logging.info("Загружаю файл...")
+    
     try:
-        with open(filepath, "rb") as file:
-            ftp_connection.storbinary(f"STOR {filename}", file)
+        folder_name = FTP_FOLDER_FOR_APKS.lstrip('/')
 
-    except:
-        logging.error("Таймаут!")
-    finally:
-        logging.info("Файл был загружен на сервер!")
-        link_to_file = f"https://{SITE_DOMAIN_FOR_LINKS}{ftp_connection.pwd()}/{filename}"
-        ftp_connection.quit()
-        return link_to_file
+        if folder_name not in ftp_connection.nlst():
+            ftp_connection.mkd(FTP_FOLDER_FOR_APKS)
+        ftp_connection.cwd(FTP_FOLDER_FOR_APKS)
+
+        logging.info("Connected.")
+
+        for folder in [year, month, day]:
+            if folder not in ftp_connection.nlst():
+                ftp_connection.mkd(folder)
+            ftp_connection.cwd(folder)
+
+        logging.info("Uploading...")
+        with open(filepath, "rb") as file:
+            time.sleep(calculated_timeout)
+            ftp_connection.storbinary(f"STOR {filename}", file,
+                                    blocksize=CHUNK_SIZE_BYTES,
+                                    callback=throttle_callback)
+
+
+    except TimeoutError as e: 
+        logging.error("Uploading error! Waiting timeout...")
+        time.sleep(TIMEOUT)
+        
+        try: 
+            ftp_connection.quit()
+        except: 
+            pass
+        
+        return upload_file_to_ftp(filename, filepath)
+        
+    except ftplib.all_errors as e: 
+
+        try: 
+            ftp_connection.quit() 
+        except: 
+            pass 
+            
+        return upload_file_to_ftp(filename, filepath)
+
+
+    logging.info("Uploaded!")
+    
+    link_to_file = f"https://{SITE_DOMAIN_FOR_LINKS}{ftp_connection.pwd()}/{filename}"
+    ftp_connection.quit()
+    return link_to_file
 
 
 def get_app_id_from_url(play_market_url):
@@ -89,7 +122,13 @@ def get_download_url_selenium(app_id):
     options.add_argument("-headless")
 
     service = FirefoxService()
-    driver = webdriver.Firefox(service=service, options=options)
+    try:
+        driver = webdriver.Firefox(service=service, options=options)
+
+    except Exception as e:
+        logging.error("Selenium network error, waiting timeout...")
+        time.sleep(TIMEOUT)
+        return get_download_url_selenium(app_id)
 
     try:
         driver.get(url)
@@ -98,54 +137,47 @@ def get_download_url_selenium(app_id):
         )
         return link.get_attribute("href")
     except Exception as e:
-        logging.error(f"Selenium сетевая ошибка, жду таймаут...")
+        logging.error("Selenium network error, waiting timeout...")
         time.sleep(TIMEOUT)
         return get_download_url_selenium(app_id)
     finally:
         driver.quit()
 
-def download_file(app_id):
+def download_file(app_id, download_url):
     max_retries = 5
     apk_path = f"tmp/{app_id}.apk"
 
     for attempt in range(1, max_retries + 1):
-        logging.info(f"[{attempt}/{max_retries}] Получаю ссылку для скачивания APK файла, id: {app_id}")
-        download_url = get_download_url_selenium(app_id)
+        logging.info(f"[{attempt}/{max_retries}] Getting APK file link, id: {app_id}")
 
         if not download_url:
-            logging.error("Не удалось получить ссылку, повторяю...")
+            logging.error("Can`t get link, waiting timeout...")
             time.sleep(TIMEOUT)
             continue
 
-        logging.info(f"Скачиваю APK файл, id: {app_id}")
-
-        downloaded = 0
+        logging.info(f"Downloadind APK file, id: {app_id}")
+        
         if os.path.exists(apk_path):
-            downloaded = os.path.getsize(apk_path)
+            os.remove(apk_path)
 
         try:
-            with requests.get(download_url, stream=True, timeout=TIMEOUT*3) as response:
+            
+            with requests.get(download_url, stream=True, timeout=TIMEOUT*2) as response:
                 response.raise_for_status()
 
-                mode = "ab" if downloaded > 0 else "wb"
-
-                with open(apk_path, mode) as apk_file:
-                    for chunk in response.raw.stream(256 * 1024, decode_content=False):
-                        try:
-                            if chunk:
-                                apk_file.write(chunk)
-                        except Exception as e:
-                            logging.error(f"Ошибка записи chunk: {e}")
-                            break  
-
-            logging.info(f"Файл скачан! id: {app_id}")
+                with open(apk_path, "wb") as apk_file:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            apk_file.write(chunk)
+            
+            logging.info(f"Downloaded! id: {app_id}")
             return True
 
         except Exception as e:
-            logging.error(f"Ошибка загрузки: {e}. Жду таймаут...")
+            logging.error(f"Uploading error: {e}. Waiting timeout...")
             time.sleep(TIMEOUT)
 
-    logging.error(f"Не удалось скачать файл после {max_retries} попыток, id: {app_id}")
+    logging.error(f"Can`t download file after {max_retries} retries, id: {app_id}")
     return False
 
 
@@ -155,41 +187,41 @@ def write_url_to_output_file(url):
 
 
 def main():
-    logging.info("Запускаю парсер.")
+    logging.info("Starting script.")
 
-    logging.info("Открываю список с URL...")
+    logging.info("Opening URL list...")
 
     with open(URLS_FILE, 'r') as file:
         urls_list = file.readlines()
 
-    logging.info(f"{len(urls_list)} URL адресов загружено.")
+    logging.info(f"{len(urls_list)} URL.")
 
     for url in urls_list:
-        if url[-1:-0] == '\n':
-            url = url[:-1]
+        url = url.strip()
 
         app_id = get_app_id_from_url(url)
+        download_url = get_download_url_selenium(app_id)
 
         if app_id:
-            while True:
-                resp = download_file(app_id)
-                if resp == True:
-                    break
+            if download_file(app_id, download_url):
                 
-            logging.info(f"Загружаю файл на сервер. id: {app_id}")
+                logging.info(f"Uploading file on server. id: {app_id}")
 
-            link_to_file = upload_file_to_ftp(f"{app_id}.apk", f"tmp/{app_id}.apk")
+                link_to_file = upload_file_to_ftp(f"{app_id}.apk", f"tmp/{app_id}.apk")
 
-            logging.info(f"Ссылка на файл: {link_to_file}")
-            write_url_to_output_file(link_to_file)
-            logging.info(f"Удаляю временный APK файл...")
-            os.remove(f"tmp/{app_id}.apk")
+                logging.info(f"File link: {link_to_file}")
+                write_url_to_output_file(link_to_file)
+                logging.info(f"Deleting temp APK file...")
+                os.remove(f"tmp/{app_id}.apk")
+            else:
+                logging.error(f"Skipping URL, link error: {url}")
+                continue
                 
         else:
-            logging.warning(f"Не удалось вытащить id приложения из ссылки")
+            logging.warning(f"Invalid link: {url}")
 
 
-    logging.info("URL адреса закончились, завершаю работу.")
+    logging.info("URL has ended, shut down script.")
 
 if __name__ == "__main__":
     main()
